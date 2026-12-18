@@ -1,0 +1,23 @@
+# Optional. Install in your own repository as .github/workflows/pages-cleanup.yml.
+name: Clean up expired Hinge files on Pages
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 * * * *"
+permissions: {}
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Run one maintenance batch
+        env:
+          ORIGIN: ${{ secrets.RELAY_PAGES_ORIGIN }}
+          TOKEN: ${{ secrets.RELAY_CLEANUP_TOKEN }}
+        run: |
+          set -eu
+          [[ "$ORIGIN" =~ ^https://[A-Za-z0-9.-]+$ ]] || exit 1
+          [[ "${#TOKEN}" -ge 32 ]] || exit 1
+          curl --silent --show-error --fail --max-time 120 --request POST \
+            --header "Authorization: Bearer $TOKEN" "$ORIGIN/v1/maintenance/cleanup" \
+            | jq -e '.ok == true'

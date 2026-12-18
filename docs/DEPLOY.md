@@ -1,6 +1,6 @@
 # Hinge Relay 部署指南
 
-本项目有两种部署方式。普通用户推荐使用 Cloudflare Dashboard 的 GitHub 集成，全程不需要在电脑上安装 Node.js、Git 或 Wrangler；命令行方式保留给开发者本地调试和高级部署。
+本页介绍 Workers 和 R2 的网页与命令行部署。使用 Pages 或独立服务请直接阅读[三种部署方式与迁移指南](HOSTING.md)。
 
 ## 一、网页端部署（推荐）
 
@@ -140,9 +140,9 @@ npm run deploy
 - 管理员 Token 最少 8 个字符；安全上建议密码管理器生成至少 16 个随机英数字符并复制粘贴，不要使用自选短密码；
 - 部署完成后可以访问 `/v1/health`。
 
-## 四、Pages 的限制
+## 四、Pages 部署
 
-把源码作为静态文件上传到 Cloudflare Pages，不能自动运行这个 Worker API。只有配置为 Pages Functions/Worker 运行环境并正确绑定 R2 时才可能工作；本项目默认目标是 Cloudflare Workers + R2，因此请优先使用 Workers & Pages 的 GitHub 导入方式。
+使用 Actions 构建的 `hinge-relay-pages` 包部署 Pages Functions，单独配置私有 R2、注册密钥与维护定时任务。详见[操作步骤](HOSTING.md#pages-functions)。
 
 ## 官方参考
 

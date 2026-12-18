@@ -1,12 +1,24 @@
 # Hinge Relay
 
-Hinge Relay 是 Hinge 的**自托管 Cloudflare 文件中转服务**，新版客户端还可以单独授权剪贴板中转。
+Hinge Relay 是 Hinge 的自托管加密文件中转服务。2.0.0 保留 API v1，支持 Workers、Pages Functions 和完全独立的 Node.js 服务。
 
-它解决的问题很简单：两台已经互相信任的 Hinge 设备暂时不在同一个局域网时，发送设备先把文件加密后放进你自己的 Cloudflare R2，接收设备之后再取回、解密、校验并确认收件。
+## 选择部署方式
 
-这不是 Hinge 官方云服务。你需要使用自己的 Cloudflare 账号部署 Worker 和 R2；Hinge 项目本身不会替你保存账号、文件或中转密钥。
+| 想怎么用 | 从这里开始 |
+| --- | --- |
+| 保留已有 Worker 和私有 R2 | [使用原有 Worker 部署流程](docs/DEPLOY.md) |
+| 在 Pages 上运行 API，继续使用 R2 | [下载 Pages 包并设置定时清理](docs/HOSTING.md#pages-functions) |
+| 在常开电脑、NAS 或服务器上运行，数据存本地 | [下载独立包，使用 Docker Compose 或 Node.js 24](docs/HOSTING.md#独立服务) |
 
-本文先简要说明 Relay 的用途，再按网页步骤带你完成部署、设备注册和收发验证。
+[构建产物](https://github.com/Chengeeker/Hinge-Relay/actions/workflows/ci.yml) · [迁移和回退](docs/HOSTING.md#更换地址和回退) · [协议说明](docs/API.md)
+
+Android 3.12.0 和 Windows 3.5.0 加入分块续传。网络中断后，在原设备通过中继重发未修改的同一文件，客户端会尝试接续原任务。接收端按完整分块恢复，最终校验整个文件。空闲时检查间隔逐步延长到 5 分钟。局域网仍然优先。
+
+两台已信任的设备暂时不在同一个局域网时，发送设备先加密文件并上传，接收设备稍后取回、解密、校验并确认收件。
+
+你自行管理服务、数据和密钥。选择独立服务时无需注册 Cloudflare 账户。
+
+下面使用 Worker 和 R2 举例。Pages 和独立服务按[部署指南](docs/HOSTING.md)完成部署后，可直接进行第 5 节的设备注册。
 
 ---
 
@@ -20,7 +32,7 @@ Hinge 的文件发送顺序是：
 
 局域网暂时连不上，并且两台设备都配置了 Cloud Relay
     → 发送端加密文件
-    → 上传到你自己的 Worker + R2
+    → 上传到自己的中转服务
     → 接收端稍后轮询
     → 下载、解密、校验 SHA-256
     → 校验通过后确认收件并清理云端文件
@@ -31,11 +43,10 @@ Hinge 的文件发送顺序是：
 ### 它能做什么
 
 - 让已经在 Hinge 中互相信任的设备在没有局域网时异步传文件。
-- 使用你自己的 Cloudflare Worker 和私有 R2，不需要 Hinge 账号，也不需要 Hinge 官方服务器。
+- 自选部署平台，不需要 Hinge 账号。
 - 在客户端上传前加密文件分块和文件元数据。
 - 接收端校验解密结果、文件大小和明文 SHA-256，确认无误后才 ACK。
 - 支持 Windows 和 Android 客户端。
-- 新版客户端在局域网不可用时可选中转加密纯文本剪贴板（需要两端额外开启独立开关）。
 
 ### 它不能做什么
 
@@ -44,8 +55,7 @@ Hinge 的文件发送顺序是：
 - 不能让局域网传输变成公网实时传输。局域网仍然优先，Cloud Relay 只是离线/异步兜底。
 - LAN 传输中断后不保证无缝续传到 Cloud Relay，也不支持远程取消已提交的传输。
 - 不能自动替你创建 Cloudflare 账号、R2 bucket 或部署密钥。
-- 不能绕过 Android 的后台剪贴板读取限制，也不能在 Hinge 被系统停止时主动唤醒它；云端剪贴板只会在接收端恢复运行并轮询时领取。
-- 不能因为导入 GitHub 或压缩包就自动部署到每个人的 Cloudflare。每个用户都必须拥有自己的 Worker、R2 和密钥。
+- 需要自行配置中转服务和密钥。
 
 ---
 
@@ -123,7 +133,7 @@ Cloudflare 会从你自己的 GitHub 仓库读取源码并自动构建 Worker。
 - `bucket_name` 是下一步要创建的 R2 bucket 名称，之后也必须逐字一致。
 - `binding` 是源代码使用的绑定标识，必须保持大写 `BUCKET`，不能改名。
 - bucket 名称使用小写英文字母、数字和短横线，长度为 3–63 个字符，不要以短横线开头或结尾；Cloudflare 还会检查名称是否已被占用。
-- `DEFAULT_TTL_HOURS` 当前默认是 `168`，表示中转记录按最多 7 天的期限清理。初次部署先保留默认值。
+- `DEFAULT_TTL_HOURS` 默认为 `168`，文件最多可领取 7 天，到期后由定时任务分批清理。初次部署先保留默认值。
 
 5. 改完后往下滚动到 `Commit changes` 区域。提交说明可以写 `Set my Worker and R2 names`。
 6. 选择直接提交到 `main`（默认选项），再点击绿色的 `Commit changes` 确认。
@@ -246,18 +256,18 @@ https://hinge-relay-alice.你的子域.workers.dev/v1/health
 
 | 名称 | 用途 | 是否两台设备相同 |
 | --- | --- | --- |
-| Worker 地址 | 指向你的 Relay 服务；只填根地址，不带 `/v1/health` | 相同 |
+| Relay 地址（旧版称 Worker 地址） | 指向你的 Relay 服务；只填根地址，不带 `/v1/health` | 相同 |
 | Relay 加密密钥 | 设备间共享的文件加密密钥；Windows 生成一次，再复制给 Android | 相同；不要手工输入或提交到 GitHub |
 | 部署 Token | Cloudflare 的 `RELAY_ADMIN_TOKEN`，只用于设备注册；最少 8 字符，建议密码管理器生成 16+ 个随机字符 | 注册时相同；成功后不长期保存 |
 | Device Token | Relay 为设备生成的日常 API 凭据 | 不同，由 Hinge 保存 |
 
 ### Windows
 
-在 Hinge **设置 → Cloud Relay** 中填写 Worker 根地址，生成并复制加密密钥，粘贴部署 Token，然后保存并注册设备。注册成功后启用 Cloud Relay。
+在 Hinge **设置 → Cloud Relay** 中填写服务的 HTTPS 根地址，生成并复制加密密钥，粘贴部署 Token，然后保存并注册设备。注册成功后启用 Cloud Relay。
 
 ### Android
 
-填写相同的 Worker 根地址和部署 Token，粘贴 Windows 生成的同一个加密密钥，注册并保存配置，然后启用 Cloud Relay。最后确认 Windows 端也已开启。
+填写相同的服务根地址和部署 Token，粘贴 Windows 生成的同一个加密密钥，注册并保存配置，然后启用 Cloud Relay。最后确认 Windows 端也已开启。
 
 部署 Token 只用于注册，Relay 加密密钥用于加解密文件；二者不能互换。Android 注册页不会长期保存部署 Token。
 
@@ -265,11 +275,9 @@ https://hinge-relay-alice.你的子域.workers.dev/v1/health
 
 ## 6. 第一次完整测试
 
-### 如果还想开启剪贴板中转
+### 剪贴板中转已移除
 
-此功能需要新版 Hinge 客户端和已部署 `/v1/clipboard` API 的 Worker；先在 Cloudflare `Deployments` 确认最新部署成功。然后在两台设备上分别开启 Cloud Relay、剪贴板中转和原有的剪贴板自动同步。
-
-测试时确保两台设备没有可用的 Hinge 局域网连接，在 Windows 复制一段普通文字，并让 Android 上的 Hinge 保持运行，等待最多约 30 秒轮询。剪贴板 Relay 只传加密纯文本（最多 16 KiB），最长保留 1 小时；它不会唤醒已被系统停止的 Hinge，Android 后台剪贴板读取也仍受系统限制。请勿用密码、验证码或密钥测试。
+Hinge 客户端的无线 ADB 剪贴板同步独立于文件中继。Relay 不再提供 `/v1/clipboard` API。若你之前部署过旧版本，请从此仓库部署当前代码；旧 Worker 会继续保留旧路由，直到完成重新部署。文件中转和 Relay 设备注册配置不受影响。
 
 建议先传一个很小的测试文件，例如几百 KB 的文本文件。
 
@@ -290,7 +298,7 @@ https://hinge-relay-alice.你的子域.workers.dev/v1/health
 
 如果局域网仍然可用，Hinge 会优先使用局域网，你可能看不到 Cloud Relay 状态。这不是失败，而是设计如此。
 
-文件由 Hinge 加密后经 HTTPS 存入私有 R2；接收端轮询下载、解密并校验 SHA-256 后确认收件。Worker 不会读取文件名、文件内容或明文 SHA-256。
+文件由 Hinge 加密后通过 HTTPS 存入私有 R2 或本机 SQLite。接收端下载、解密并校验 SHA-256 后确认收件。服务端可以看到密文大小和路由标识，文件名、文件内容与明文摘要保持加密。
 
 ---
 
@@ -401,3 +409,8 @@ HINGE_RELAY_UPSTREAM=你的上游仓库，例如 Chengeeker/Hinge-Relay
 - [Cloudflare Worker Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)：网页添加 `RELAY_ADMIN_TOKEN`。
 
 本项目是用户自托管软件。部署后的 Cloudflare 费用、配额、域名和账号权限由部署者自己承担和管理，请以 Cloudflare 当前官方文档和控制台显示为准。
+
+
+## 已纳入 2.0.0 的可靠性修复
+
+限制单次上传为 10,000 个 8 MiB 分块（最大 78.125 GiB）；上传完成前核对实际对象大小；补齐完成与收件确认的安全重复请求、过期访问限制和分页清理。收件确认后的加密清单及回执标记最多保留配置的 TTL，文件内容仍在确认时删除。API v1 不变，无需新增绑定或密钥。Windows/Android 2.5.2 会提前拒绝超限文件；具体重试、保留期限和旧任务兼容边界见 [API 文档](docs/API.md#reliability-update-relay-102-api-v1-unchanged)。

@@ -14,6 +14,9 @@ The managed source set is:
 ```text
 src/
 tests/
+scripts/
+deploy/
+.gitignore
 .github/
 package.json
 package-lock.json
@@ -33,6 +36,7 @@ Keep these files user-owned and never overwrite them during an upstream sync:
 wrangler.jsonc
 .dev.vars
 .env*
+relay-data/
 .hinge-upstream.json
 Cloudflare secrets and bindings
 ```

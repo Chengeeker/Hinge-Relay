@@ -11,6 +11,16 @@ X-Hinge-Relay-Device: <opaqueRelayDeviceId>
 
 Registration auth failures are distinguishable: `503` with code `admin_token_not_configured` means the Worker Secret is missing or shorter than 8 characters; `401` with code `admin_auth_failed` means the submitted token is missing or does not match. Eight characters is only the enforced floor; use a randomly generated token (16+ characters recommended), not a human-chosen short password. After adding or changing the secret in the Cloudflare dashboard, deploy the Worker before registering.
 
+## Relay 2.0.0 compatibility
+
+The Worker, Pages function and standalone server use the same API v1 payloads. Health adds `serverTime` (Unix seconds) and `maxTtlHours`. Choose an expiry at or before the server deadline. For a resume, reuse the original expiry and identity. Health is independent of storage and registration.
+
+Creating or resuming an upload returns `transferId`, `uploadId`, `partSize`, `partCount`, `createdAt`, `expiresAt` and an ordered `uploadedParts` array of `{partNumber, etag}`. Numbers start at 1. Older servers may omit the extra fields. Preserve the original encrypted manifest and part list before attempting completion. Retry an uncertain completion with the same request. A missing legacy task after a lost response is ambiguous. Verify delivery before starting a new task.
+
+Inbox and receipt queries accept a URL-encoded `cursor`. Continue while the returned cursor is non-null even on an empty filtered page. Commit a local receive record before acknowledging. Once inbox cleanup has finished, replaying ACK will not recreate a consumed receipt.
+
+`POST /v1/maintenance/cleanup` runs one bounded batch. On Pages use a separate bearer secret of at least 32 characters in `RELAY_CLEANUP_TOKEN`. Disabled by default. A repeated request within the same UTC minute returns 429. Workers use a scheduled event and the standalone process has its own timer. See [Hosting](HOSTING.md).
+
 ## Endpoints
 
 | Method | Path | Purpose |
@@ -30,3 +40,14 @@ Registration auth failures are distinguishable: `503` with code `admin_token_not
 The fixed plaintext part size is 8 MiB. Each encrypted part is the plaintext plus a 16-byte AES-GCM tag. Object keys are derived from opaque IDs; original file names never become object keys.
 
 The outer inbox manifest contains only routing, expiry, part geometry, ciphertext size, and encrypted metadata. Hinge decrypts the metadata and verifies the final plaintext SHA-256 before acknowledging.
+
+
+## Reliability update (Relay 1.0.2, API v1 unchanged)
+
+- Uploads are limited to 10,000 parts of 8 MiB plaintext (maximum 78.125 GiB per file). Windows/Android 2.5.2 reject oversized files before hashing/upload. Non-final parts must declare the full encrypted block size; completion checks the actual R2 object size against the manifest before publishing.
+- Repeating complete with the same authenticated sender and identical manifest returns the stored/delivered result. A changed manifest is rejected. New multipart objects carry sender/transfer metadata so an interrupted completion can resume after R2 completion without completing the consumed upload ID again.
+- ACK stores an acknowledgement marker before destructive cleanup. Retrying as the same receiver finishes partial cleanup and returns delivered; an unknown or other receiver's transfer still returns 404. Markers retain the encrypted manifest and routing/receipt metadata, never file bytes or plaintext names, for the configured TTL after delivery (default seven days). In 2.0.0 a fully processed ACK can be retried after receipt consumption.
+- Expired transfers are excluded from inbox and rejected for download/new completion/first ACK with 410. Cleanup paginates inbox, unfinished transfers, receipts and acknowledgement markers. Receipts and markers expire after the configured TTL following delivery.
+- Deploying this patch requires no new bindings or secrets. Health reports the actual code version; an older RELAY_VERSION variable in a user-owned wrangler.jsonc does not override it.
+- An upload initiated before this patch can still complete normally. If that old upload already completed in R2 but failed before publishing its manifest, missing ownership metadata prevents safe recovery: retry as a new file task. Already published old inbox records remain readable until expiry.
+- Concurrent writes to one upload are still unsupported; clients continue sequential upload. Hinge Android 3.12.0 and Windows 3.5.0 implement bounded transient retries and persistent checkpoints. Cancellation after publication and real-time desktop streaming are outside this API.
