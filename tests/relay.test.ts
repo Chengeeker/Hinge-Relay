@@ -1,5 +1,7 @@
-import { describe, expect, it } from "vitest";
-import worker from "../src/index";
+import { describe, expect, expectTypeOf, it } from "vitest";
+import worker, { cleanupExpired, fetchRelay } from "../src/index";
+import { isManifest, MAX_PART_COUNT, PART_SIZE } from "../src/lib/validation";
+import type { Env, RelayBucket } from "../src/types";
 
 const adminToken = "A".repeat(8);
 const senderId = "sender-device-01";
@@ -9,12 +11,16 @@ const transferId = "123e4567-e89b-42d3-a456-426614174000";
 type StoredObject = {
   bytes: Uint8Array;
   contentType?: string;
+  customMetadata?: Record<string, string>;
 };
 
-class MemoryBucket {
+class MemoryBucket implements RelayBucket {
   private readonly objects = new Map<string, StoredObject>();
-  private readonly uploads = new Map<string, { key: string; parts: Map<number, Uint8Array> }>();
+  private readonly uploads = new Map<string, { key: string; parts: Map<number, Uint8Array>; customMetadata?: Record<string, string> }>();
   private nextUpload = 1;
+  failInboxWrite = false;
+  failInboxDelete = false;
+  failDelete?: string;
 
   async get(key: string, options?: { range?: { offset: number; length: number } }): Promise<any> {
     const stored = this.objects.get(key);
@@ -27,31 +33,46 @@ class MemoryBucket {
 
   async head(key: string): Promise<any> {
     const stored = this.objects.get(key);
-    return stored ? { key, size: stored.bytes.length } : null;
+    return stored ? { key, size: stored.bytes.length, customMetadata: stored.customMetadata } : null;
   }
 
-  async put(key: string, value: unknown, options?: { httpMetadata?: { contentType?: string } }): Promise<void> {
+  async put(key: string, value: unknown, options?: Parameters<RelayBucket["put"]>[2]): Promise<void | null> {
+    if (key.startsWith("inbox/") && this.failInboxWrite) {
+      this.failInboxWrite = false;
+      throw new Error("simulated inbox write failure");
+    }
+    const bytes = await bodyBytes(value);
+    if (options?.onlyIf?.etagDoesNotMatch === "*" && this.objects.has(key)) return null;
     this.objects.set(key, {
-      bytes: await bodyBytes(value),
+      bytes,
       contentType: options?.httpMetadata?.contentType,
     });
   }
 
   async delete(key: string): Promise<void> {
+    if (key === this.failDelete) {
+      this.failDelete = undefined;
+      throw new Error("simulated delete failure");
+    }
+    if (key.startsWith("inbox/") && this.failInboxDelete) {
+      this.failInboxDelete = false;
+      throw new Error("simulated inbox delete failure");
+    }
     this.objects.delete(key);
   }
 
-  async list(options: { prefix?: string; limit?: number }): Promise<any> {
-    const keys = [...this.objects.keys()]
-      .filter((key) => key.startsWith(options.prefix ?? ""))
-      .sort()
-      .slice(0, options.limit ?? 1000);
-    return { objects: keys.map((key) => ({ key })), truncated: false, cursor: undefined };
+  async list(options: { prefix?: string; limit?: number; cursor?: string }): Promise<any> {
+    const remaining = [...this.objects.keys()]
+      .filter((key) => key.startsWith(options.prefix ?? "") && (!options.cursor || key > options.cursor)).sort();
+    const keys = remaining.slice(0, options.limit ?? 1000);
+    const truncated = remaining.length > keys.length;
+    return { objects: keys.map((key) => ({ key, uploaded: new Date() })), truncated,
+      cursor: truncated ? keys.at(-1) : undefined };
   }
 
-  createMultipartUpload(key: string): any {
+  createMultipartUpload(key: string, options?: { customMetadata?: Record<string, string> }): any {
     const uploadId = `upload-${this.nextUpload++}`;
-    const upload = { key, parts: new Map<number, Uint8Array>() };
+    const upload = { key, parts: new Map<number, Uint8Array>(), customMetadata: options?.customMetadata };
     this.uploads.set(uploadId, upload);
     return this.multipart(uploadId, upload);
   }
@@ -62,7 +83,7 @@ class MemoryBucket {
     return this.multipart(uploadId, upload);
   }
 
-  private multipart(uploadId: string, upload: { key: string; parts: Map<number, Uint8Array> }): any {
+  private multipart(uploadId: string, upload: { key: string; parts: Map<number, Uint8Array>; customMetadata?: Record<string, string> }): any {
     return {
       uploadId,
       uploadPart: async (partNumber: number, body: ReadableStream<Uint8Array>) => {
@@ -72,8 +93,9 @@ class MemoryBucket {
       },
       complete: async (parts: Array<{ partNumber: number }>) => {
         const bytes = parts.flatMap((part) => [...(upload.parts.get(part.partNumber) ?? [])]);
-        this.objects.set(upload.key, { bytes: Uint8Array.from(bytes) });
+        this.objects.set(upload.key, { bytes: Uint8Array.from(bytes), customMetadata: upload.customMetadata });
         this.uploads.delete(uploadId);
+        return this.head(upload.key);
       },
       abort: async () => this.uploads.delete(uploadId),
     };
@@ -99,13 +121,13 @@ async function bodyBytes(value: unknown): Promise<Uint8Array> {
   return new Uint8Array(await new Response(value as BodyInit).arrayBuffer());
 }
 
-function env(bucket: MemoryBucket, configuredAdminToken: string | null = adminToken) {
+function env(bucket: MemoryBucket, configuredAdminToken: string | null = adminToken): Env {
   return {
     BUCKET: bucket,
     RELAY_ADMIN_TOKEN: configuredAdminToken ?? undefined,
     RELAY_VERSION: "test",
     DEFAULT_TTL_HOURS: "24",
-  } as any;
+  };
 }
 
 function auth(token: string, deviceId: string): HeadersInit {
@@ -116,7 +138,7 @@ function auth(token: string, deviceId: string): HeadersInit {
 }
 
 function metadata(value: string): string {
-  return btoa(value);
+  return btoa(value).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
 }
 
 async function call(
@@ -133,48 +155,53 @@ async function call(
 }
 
 describe("Hinge Relay API", () => {
-  it("queues only bounded authenticated ciphertext for the registered receiver", async () => {
+  it("accepts the native R2 binding and advertises clock and TTL without exposing deployment details", async () => {
+    expectTypeOf<R2Bucket>().toMatchTypeOf<RelayBucket>();
     const bucket = new MemoryBucket();
-    const register = async (relayDeviceId: string) => {
-      const response = await call(bucket, "/v1/register", {
-        method: "POST", headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ relayDeviceId }),
+    const response = await fetchRelay(new Request("https://relay.test/v1/health"), env(bucket));
+    const health = await response.json() as { serverTime: number };
+    expect(health).toEqual({
+      service: "hinge-relay", relayVersion: "2.0.0", apiVersion: 1, configSchemaVersion: 1,
+      serverTime: expect.any(Number), maxTtlHours: 24,
+    });
+    expect(Math.abs(health.serverTime - Math.floor(Date.now() / 1000))).toBeLessThan(5);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+  });
+
+  it("bounds JSON input, including streamed requests with no content length", async () => {
+    const bucket = new MemoryBucket();
+    for (const path of ["/v1/register", "/v1/transfers", `/v1/transfers/${transferId}/complete`]) {
+      const result = await call(bucket, path, {
+        method: "POST", body: "x".repeat(path.endsWith("/complete") ? 4 * 1024 * 1024 + 1 : 16385),
       });
-      return (await response.json() as { deviceToken: string }).deviceToken;
-    };
-    const senderToken = await register(senderId);
-    const receiverToken = await register(receiverId);
-    const now = Math.floor(Date.now() / 1000);
-    const envelope = {
-      version: 1, eventId: transferId, senderRelayDeviceId: senderId,
-      receiverRelayDeviceId: receiverId, createdAt: now, createdAtMs: now * 1000 + 2,
-      expiresAt: now + 3600,
-      ciphertext: "dGVzdA", nonce: "AAAAAAAAAAAAAAAA", tag: "AAAAAAAAAAAAAAAAAAAAAA",
-    };
-    const send = (token: string, value = envelope) => call(bucket, "/v1/clipboard", {
-      method: "POST", headers: { ...auth(token, senderId), "Content-Type": "application/json" },
-      body: JSON.stringify(value),
-    });
-    expect((await send(senderToken)).status).toBe(201);
-    expect((await send("wrong-token")).status).toBe(401);
-    expect((await send(senderToken)).status).toBe(409);
-    expect((await send(senderToken, { ...envelope, expiresAt: now + 7200 })).status).toBe(422);
-    const earlierId = "123e4567-e89b-42d3-a456-426614174001";
-    expect((await send(senderToken, { ...envelope, eventId: earlierId, createdAtMs: now * 1000 + 1 })).status).toBe(201);
-    const inbox = await call(bucket, "/v1/clipboard", { headers: auth(receiverToken, receiverId) });
-    const items = (await inbox.json() as { items: Array<{ eventId: string }> }).items;
-    expect(items.map((item) => item.eventId)).toEqual([earlierId, transferId]);
-    const otherInbox = await call(bucket, "/v1/clipboard", { headers: auth(senderToken, senderId) });
-    expect((await otherInbox.json() as { items: unknown[] }).items).toHaveLength(0);
-    const ack = await call(bucket, `/v1/clipboard/${transferId}/ack`, {
-      method: "POST", headers: auth(receiverToken, receiverId), body: "{}",
-    });
-    expect(ack.status).toBe(200);
-    expect((await call(bucket, `/v1/clipboard/${earlierId}/ack`, {
-      method: "POST", headers: auth(receiverToken, receiverId), body: "{}",
-    })).status).toBe(200);
-    const emptied = await call(bucket, "/v1/clipboard", { headers: auth(receiverToken, receiverId) });
-    expect((await emptied.json() as { items: unknown[] }).items).toHaveLength(0);
+      expect(result.status).toBe(413);
+    }
+  });
+
+  it("requires a separate maintenance secret and throttles repeated requests", async () => {
+    const bucket = new MemoryBucket();
+    const secret = "m".repeat(32);
+    const run = (configured?: string, provided = secret, admin = adminToken) =>
+      fetchRelay(new Request("https://relay.test/v1/maintenance/cleanup", {
+        method: "POST", headers: { Authorization: `Bearer ${provided}` },
+      }), { ...env(bucket, admin), RELAY_CLEANUP_TOKEN: configured });
+    await bucket.put("receipts/device/old.json", JSON.stringify({ deliveredAt: 1 }));
+    expect((await run()).status).toBe(404);
+    expect((await run("short")).status).toBe(404);
+    expect((await run(secret, secret, secret)).status).toBe(404);
+    expect((await run(secret, adminToken)).status).toBe(401);
+    expect(await bucket.head("receipts/device/old.json")).not.toBeNull();
+    const results = await Promise.all([run(secret), run(secret)]);
+    expect(results.map(r => r.status).sort()).toEqual([200, 429]);
+    expect(results.find(r => r.status === 429)?.headers.get("retry-after")).toBe("60");
+    expect(await bucket.head("receipts/device/old.json")).toBeNull();
+  });
+
+  it("does not expose the removed clipboard relay API", async () => {
+    const bucket = new MemoryBucket();
+    expect((await call(bucket, "/v1/clipboard")).status).toBe(404);
+    expect((await call(bucket, "/v1/clipboard", { method: "POST" })).status).toBe(404);
+    expect((await call(bucket, `/v1/clipboard/${transferId}/ack`, { method: "POST" })).status).toBe(404);
   });
   it("accepts an 8-character admin token and distinguishes registration auth failures", async () => {
     const bucket = new MemoryBucket();
@@ -222,19 +249,25 @@ describe("Hinge Relay API", () => {
     expect((await health.json() as { apiVersion: number }).apiVersion).toBe(1);
 
     const expiresAt = Math.floor(Date.now() / 1000) + 3600;
-    const create = await call(bucket, "/v1/transfers", {
+    const createRequest = (count = 1, expires = expiresAt) => call(bucket, "/v1/transfers", {
       method: "POST",
       headers: { ...auth(sender.deviceToken, senderId), "Content-Type": "application/json" },
       body: JSON.stringify({
         transferId,
         receiverRelayDeviceId: receiverId,
         partSize: 8 * 1024 * 1024,
-        partCount: 1,
-        expiresAt,
+        partCount: count,
+        expiresAt: expires,
       }),
     });
+    expect((await createRequest(1, 1)).status).toBe(410);
+    expect((await createRequest(1, expiresAt + 86400)).status).toBe(422);
+    const create = await createRequest();
     expect(create.status).toBe(200);
     const session = await create.json() as { uploadId: string };
+    expect(session).toMatchObject({ createdAt: expect.any(Number), expiresAt, uploadedParts: [] });
+    expect((await createRequest(2)).status).toBe(409);
+    expect((await createRequest(1, expiresAt + 1)).status).toBe(409);
 
     const encryptedPart = new Uint8Array(16).fill(7);
     const upload = await call(bucket, `/v1/transfers/${transferId}/parts/1?uploadId=${session.uploadId}`, {
@@ -244,6 +277,9 @@ describe("Hinge Relay API", () => {
     });
     expect(upload.status).toBe(200);
     const uploaded = await upload.json() as { etag: string };
+    const resumed = await createRequest();
+    expect(await resumed.json()).toEqual({ ...session, uploadedParts: [{ partNumber: 1, etag: uploaded.etag }] });
+    expect((await bucket.list({ prefix: "partstates/" })).objects).toHaveLength(1);
 
     const manifest = {
       version: 1,
@@ -260,12 +296,30 @@ describe("Hinge Relay API", () => {
       metadataNonce: "AAAAAAAAAAAAAAAA",
       metadataTag: "AAAAAAAAAAAAAAAAAAAAAA",
     };
+    const completeRequest = (value = manifest) => call(bucket, `/v1/transfers/${transferId}/complete`, {
+      method: "POST", headers: { ...auth(sender.deviceToken, senderId), "Content-Type": "application/json" },
+      body: JSON.stringify({ manifest: value, parts: [{ partNumber: 1, etag: uploaded.etag }] }),
+    });
+    expect((await completeRequest({ ...manifest, ciphertextSize: encryptedPart.length + 1 })).status).toBe(422);
+    expect(await bucket.head(`inbox/${receiverId}/${transferId}.json`)).toBeNull();
+    bucket.failInboxWrite = true;
+    expect((await completeRequest()).status).toBe(500);
     const complete = await call(bucket, `/v1/transfers/${transferId}/complete`, {
       method: "POST",
       headers: { ...auth(sender.deviceToken, senderId), "Content-Type": "application/json" },
       body: JSON.stringify({ manifest, parts: [{ partNumber: 1, etag: uploaded.etag }] }),
     });
     expect(complete.status).toBe(200);
+    expect((await bucket.list({ prefix: "partstates/" })).objects).toHaveLength(0);
+    expect((await completeRequest()).status).toBe(200);
+    expect((await completeRequest({ ...manifest, metadataCiphertext: metadata("changed") })).status).toBe(409);
+    expect(MAX_PART_COUNT).toBe(10000);
+    const oversized = await call(bucket, "/v1/transfers", {
+      method: "POST", headers: { ...auth(sender.deviceToken, senderId), "Content-Type": "application/json" },
+      body: JSON.stringify({ transferId, receiverRelayDeviceId: receiverId, partSize: 8388608, partCount: 10001, expiresAt }),
+    });
+    expect(oversized.status).toBe(422);
+    expect(isManifest({ ...manifest, partCount: 2 })).toBe(false);
 
     const inbox = await call(bucket, "/v1/inbox", { headers: auth(receiver.deviceToken, receiverId) });
     expect(inbox.status).toBe(200);
@@ -277,12 +331,32 @@ describe("Hinge Relay API", () => {
     expect(download.status).toBe(200);
     expect(new Uint8Array(await download.arrayBuffer())).toEqual(encryptedPart);
 
+    await bucket.put(`inbox/${receiverId}/${transferId}.json`, JSON.stringify({ ...manifest, expiresAt: 1 }));
+    expect((await call(bucket, `/v1/transfers/${transferId}/parts/1`, {
+      headers: auth(receiver.deviceToken, receiverId),
+    })).status).toBe(410);
+    const expiredInbox = await call(bucket, "/v1/inbox", { headers: auth(receiver.deviceToken, receiverId) });
+    expect((await expiredInbox.json() as { items: unknown[] }).items).toHaveLength(0);
+    await bucket.put(`inbox/${receiverId}/${transferId}.json`, JSON.stringify(manifest));
+
+    expect((await call(bucket, `/v1/transfers/${transferId}/ack`, {
+      method: "POST", headers: auth(sender.deviceToken, senderId),
+    })).status).toBe(404);
+    bucket.failInboxDelete = true;
+    expect((await call(bucket, `/v1/transfers/${transferId}/ack`, {
+      method: "POST", headers: auth(receiver.deviceToken, receiverId),
+    })).status).toBe(500);
+
     const ack = await call(bucket, `/v1/transfers/${transferId}/ack`, {
       method: "POST",
       headers: { ...auth(receiver.deviceToken, receiverId), "Content-Type": "application/json" },
       body: "{}",
     });
     expect(ack.status).toBe(200);
+    expect((await call(bucket, `/v1/transfers/${transferId}/ack`, {
+      method: "POST", headers: auth(receiver.deviceToken, receiverId),
+    })).status).toBe(200);
+    expect((await completeRequest()).status).toBe(200);
 
     const receipts = await call(bucket, "/v1/receipts", { headers: auth(sender.deviceToken, senderId) });
     expect((await receipts.json() as { items: Array<{ transferId: string }> }).items[0].transferId).toBe(transferId);
@@ -291,6 +365,10 @@ describe("Hinge Relay API", () => {
       headers: auth(sender.deviceToken, senderId),
     });
     expect(deleteReceipt.status).toBe(204);
+    expect((await call(bucket, `/v1/transfers/${transferId}/ack`, {
+      method: "POST", headers: auth(receiver.deviceToken, receiverId),
+    })).status).toBe(200);
+    expect((await bucket.list({ prefix: "receipts/" })).objects).toHaveLength(0);
   });
 
   it("rejects device requests with a missing or invalid token", async () => {
@@ -299,5 +377,94 @@ describe("Hinge Relay API", () => {
       headers: auth("wrong-token", senderId),
     });
     expect(response.status).toBe(401);
+  });
+
+  it("resumes an existing v1 upload and returns ordered, authenticated ETags", async () => {
+    const bucket = new MemoryBucket();
+    const register = async (relayDeviceId: string) => {
+      const response = await call(bucket, "/v1/register", {
+        method: "POST", headers: { Authorization: `Bearer ${adminToken}` },
+        body: JSON.stringify({ relayDeviceId }),
+      });
+      return (await response.json() as { deviceToken: string }).deviceToken;
+    };
+    const token = await register(senderId);
+    await register(receiverId);
+    const createdAt = Math.floor(Date.now() / 1000);
+    const request = {
+      transferId, receiverRelayDeviceId: receiverId, partSize: PART_SIZE, partCount: 4, expiresAt: createdAt + 3600,
+    };
+    const key = `transfers/${senderId}/${transferId}.json`;
+    await bucket.put(key, JSON.stringify({
+      version: 1, ...request, senderRelayDeviceId: senderId, createdAt, uploadId: "existing",
+      objectKey: `blobs/${receiverId}/${transferId}.bin`, parts: { 4: "four", 1: "one", 2: "two" },
+    }));
+    const resume = (authToken: string) => call(bucket, "/v1/transfers", {
+      method: "POST", headers: auth(authToken, senderId), body: JSON.stringify(request),
+    });
+    expect((await resume("incorrect")).status).toBe(401);
+    expect(await (await resume(token)).json()).toMatchObject({
+      transferId, uploadId: "existing", createdAt, expiresAt: request.expiresAt,
+      uploadedParts: [{ partNumber: 1, etag: "one" }, { partNumber: 2, etag: "two" }, { partNumber: 4, etag: "four" }],
+    });
+  });
+
+  it("preserves a published blob when cleaning stale upload state and retries failed deletes", async () => {
+    const bucket = new MemoryBucket();
+    const blob = `blobs/${receiverId}/${transferId}.bin`;
+    const state = `transfers/${senderId}/${transferId}.json`;
+    const shard = `partstates/${senderId}/${transferId}/0.json`;
+    const inbox = `inbox/${receiverId}/${transferId}.json`;
+    const now = Math.floor(Date.now() / 1000);
+    const manifest = {
+      version: 1, transferId, senderRelayDeviceId: senderId, receiverRelayDeviceId: receiverId,
+      createdAt: now, expiresAt: now + 3600, partCount: 1, partSize: PART_SIZE,
+      encryption: "AES-256-GCM", ciphertextSize: 16, metadataCiphertext: "opaque",
+      metadataNonce: "A".repeat(16), metadataTag: "A".repeat(22),
+    };
+    await bucket.put(blob, new Uint8Array(16));
+    await bucket.put(inbox, JSON.stringify(manifest));
+    await bucket.put(state, JSON.stringify({
+      ...manifest, expiresAt: 1, objectKey: blob, uploadId: "old", parts: {}, partShards: 1,
+    }));
+    await bucket.put(shard, "{}");
+    bucket.failDelete = shard;
+    await expect(cleanupExpired(env(bucket))).rejects.toThrow("deferred");
+    expect(await bucket.head(state)).not.toBeNull();
+    await cleanupExpired(env(bucket));
+    expect(await bucket.head(state)).toBeNull();
+    expect(await bucket.head(shard)).toBeNull();
+    expect(await bucket.head(blob)).not.toBeNull();
+    expect(await bucket.head(inbox)).not.toBeNull();
+
+    await bucket.put(inbox, JSON.stringify({ ...manifest, expiresAt: 1 }));
+    bucket.failDelete = blob;
+    await expect(cleanupExpired(env(bucket))).rejects.toThrow("deferred");
+    expect(await bucket.head(inbox)).not.toBeNull();
+    await cleanupExpired(env(bucket));
+    expect(await bucket.head(blob)).toBeNull();
+    expect(await bucket.head(inbox)).toBeNull();
+  });
+
+  it("cleans beyond the first page and expires receipts and acknowledgement markers", async () => {
+    const bucket = new MemoryBucket();
+    const now = Math.floor(Date.now() / 1000);
+    for (let i = 0; i < 205; i++) {
+      const key = String(i).padStart(3, "0");
+      await bucket.put(`transfers/sender/${key}.json`, JSON.stringify({ expiresAt: i < 200 ? now + 3600 : now - 1 }));
+      await bucket.put(`receipts/sender/${key}.json`, JSON.stringify({ deliveredAt: i < 200 ? now : 1 }));
+      await bucket.put(`acknowledgements/receiver/${key}.json`, JSON.stringify({ receipt: { deliveredAt: i < 200 ? now : 1 } }));
+      await bucket.put(`inbox/receiver/${key}.json`, "{}");
+    }
+    await worker.scheduled({}, env(bucket));
+    expect((await bucket.list({ prefix: "inbox/" })).objects).toHaveLength(205 - 24);
+    expect((await bucket.list({ prefix: "transfers/" })).objects).toHaveLength(205);
+    for (let pass = 1; pass < 26; pass++) await cleanupExpired(env(bucket));
+    for (const prefix of ["transfers/", "receipts/", "acknowledgements/"]) {
+      expect((await bucket.list({ prefix })).objects).toHaveLength(200);
+    }
+    expect((await bucket.list({ prefix: "inbox/" })).objects).toHaveLength(0);
+    await worker.scheduled({}, env(bucket));
+    expect((await bucket.list({ prefix: "transfers/" })).objects).toHaveLength(200);
   });
 });

@@ -1,26 +1,10 @@
-import type { ClipboardEnvelope, RelayManifest, UploadedPart } from "../types";
+import type { RelayManifest, UploadedPart } from "../types";
 
 export const API_VERSION = 1;
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PART_SIZE = 8 * 1024 * 1024;
-export const MAX_PART_COUNT = 65536;
+export const MAX_PART_COUNT = 10000;
 export const MAX_TTL_HOURS = 24 * 30;
-export const MAX_CLIPBOARD_CIPHERTEXT_LENGTH = 22000;
-
-export function isClipboardEnvelope(value: unknown): value is ClipboardEnvelope {
-  if (typeof value !== "object" || value === null) return false;
-  const item = value as Partial<ClipboardEnvelope>;
-  return item.version === 1 && isTransferId(item.eventId) &&
-    isSafeId(item.senderRelayDeviceId) && isSafeId(item.receiverRelayDeviceId) &&
-    isFiniteInteger(item.createdAt, 0, Number.MAX_SAFE_INTEGER) &&
-    isFiniteInteger(item.createdAtMs, 0, Number.MAX_SAFE_INTEGER) &&
-    Math.floor(item.createdAtMs / 1000) === item.createdAt &&
-    isFiniteInteger(item.expiresAt, 1, Number.MAX_SAFE_INTEGER) &&
-    isBase64Url(item.ciphertext) && item.ciphertext.length <= MAX_CLIPBOARD_CIPHERTEXT_LENGTH &&
-    isBase64Url(item.nonce) && item.nonce.length === 16 &&
-    isBase64Url(item.tag) && item.tag.length === 22;
-}
-
 export function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{8,160}$/.test(value);
 }
@@ -55,10 +39,10 @@ export function isManifest(value: unknown): value is RelayManifest {
     manifest.partSize === PART_SIZE &&
     isFiniteInteger(manifest.partCount, 1, MAX_PART_COUNT) &&
     isFiniteInteger(manifest.ciphertextSize, 16, Number.MAX_SAFE_INTEGER) &&
-    manifest.ciphertextSize >= manifest.partCount * 16 &&
+    manifest.ciphertextSize >= (manifest.partCount - 1) * (PART_SIZE + 16) + 16 &&
     manifest.ciphertextSize <= manifest.partCount * (PART_SIZE + 16) &&
     manifest.encryption === "AES-256-GCM" &&
-    isBase64Url(manifest.metadataCiphertext) &&
+    isBase64Url(manifest.metadataCiphertext) && manifest.metadataCiphertext.length <= 65536 &&
     typeof metadataNonce === "string" &&
     metadataNonce.length === 16 &&
     typeof metadataTag === "string" &&
@@ -73,7 +57,7 @@ export function isBase64Url(value: unknown): value is string {
 
 export function ttlHours(envValue: string | undefined): number {
   const parsed = Number(envValue);
-  return Number.isFinite(parsed) && parsed > 0
+  return Number.isFinite(parsed) && parsed >= 1
     ? Math.min(Math.floor(parsed), MAX_TTL_HOURS)
     : 168;
 }

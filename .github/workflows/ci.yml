@@ -1,8 +1,10 @@
 name: relay-ci
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
+    paths-ignore: ['**.md']
   pull_request:
 
 permissions:
@@ -11,13 +13,31 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      WRANGLER_SEND_METRICS: 'false'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v6
         with:
-          node-version: 22
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
           cache: npm
       - run: npm ci
       - run: npm run check
       - run: npm test
       - run: npm run deploy:dry
+      - run: npm run build
+      - run: npm run test:deployments
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hinge-relay-pages
+          path: dist/pages/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hinge-relay-node
+          path: dist/node/
+          include-hidden-files: true
+          if-no-files-found: error

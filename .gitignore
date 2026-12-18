@@ -5,3 +5,9 @@ dist/
 .env*
 !.env.example
 coverage/
+relay-data/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.dev.vars.*
+!.dev.vars.example

@@ -1,0 +1,15 @@
+services:
+  relay:
+    build: .
+    restart: unless-stopped
+    environment:
+      RELAY_ADMIN_TOKEN: ${RELAY_ADMIN_TOKEN:?Set a long random registration secret}
+      DEFAULT_TTL_HOURS: ${DEFAULT_TTL_HOURS:-168}
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - relay-data:/data
+    security_opt:
+      - no-new-privileges:true
+volumes:
+  relay-data:

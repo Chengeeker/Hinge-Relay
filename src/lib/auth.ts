@@ -1,4 +1,5 @@
 import type { DeviceRecord, Env } from "../types";
+import { isSafeId } from "./validation";
 
 export function bearerToken(request: Request): string | null {
   const value = request.headers.get("Authorization") ?? "";
@@ -46,10 +47,12 @@ export function verifyAdminToken(
 }
 
 export async function readDevice(env: Env, relayDeviceId: string): Promise<DeviceRecord | null> {
+  if (!isSafeId(relayDeviceId)) return null;
   const object = await env.BUCKET.get(`devices/${relayDeviceId}.json`);
   if (!object) return null;
   try {
-    return await object.json<DeviceRecord>();
+    const device = await object.json<DeviceRecord>();
+    return device?.relayDeviceId === relayDeviceId && typeof device.tokenHash === "string" ? device : null;
   } catch {
     return null;
   }
@@ -61,7 +64,7 @@ export async function authenticateDevice(
 ): Promise<DeviceRecord | null> {
   const relayDeviceId = deviceHeader(request);
   const token = bearerToken(request);
-  if (!relayDeviceId || !token) return null;
+  if (!relayDeviceId || !token || token.length > 256) return null;
   const device = await readDevice(env, relayDeviceId);
   if (!device) return null;
   const tokenHash = await sha256Hex(token);

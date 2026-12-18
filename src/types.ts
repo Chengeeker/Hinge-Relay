@@ -1,6 +1,47 @@
+// The HTTP layer only needs this subset of an object store. R2Bucket satisfies
+// it structurally. Other backends can expose the same range and multipart API.
+export interface RelayObject {
+  size: number;
+  customMetadata?: Record<string, string>;
+}
+
+export interface RelayBody extends RelayObject {
+  body: ReadableStream<Uint8Array>;
+  json<T>(): Promise<T>;
+}
+
+export interface RelayMultipart {
+  uploadId: string;
+  uploadPart(partNumber: number, body: ReadableStream<Uint8Array>): Promise<UploadedPart>;
+  complete(parts: UploadedPart[]): Promise<RelayObject>;
+  abort(): Promise<unknown>;
+}
+
+export interface RelayBucket {
+  get(key: string, options?: { range?: { offset: number; length: number } }): Promise<RelayBody | null>;
+  head(key: string): Promise<RelayObject | null>;
+  // If onlyIf.etagDoesNotMatch is "*", atomically insert or return null on conflict.
+  put(key: string, value: string, options?: {
+    httpMetadata?: { contentType?: string };
+    onlyIf?: { etagDoesNotMatch: string };
+  }): Promise<unknown>;
+  delete(key: string): Promise<unknown>;
+  list(options: { prefix: string; limit: number; cursor?: string }): Promise<{
+    objects: { key: string; uploaded: Date }[];
+    truncated: boolean;
+    cursor?: string;
+  }>;
+  createMultipartUpload(key: string, options: {
+    httpMetadata: { contentType: string };
+    customMetadata: Record<string, string>;
+  }): Promise<RelayMultipart>;
+  resumeMultipartUpload(key: string, uploadId: string): RelayMultipart;
+}
+
 export interface Env {
-  BUCKET: R2Bucket;
-  RELAY_ADMIN_TOKEN: string;
+  BUCKET: RelayBucket;
+  RELAY_ADMIN_TOKEN?: string;
+  RELAY_CLEANUP_TOKEN?: string;
   RELAY_VERSION?: string;
   DEFAULT_TTL_HOURS?: string;
 }
@@ -28,6 +69,8 @@ export interface TransferRecord {
   expiresAt: number;
   createdAt: number;
   parts: Record<string, string>;
+  // Absent on v1 uploads, where all ETags are stored in parts.
+  partShards?: number;
 }
 
 export interface RelayManifest {
@@ -55,20 +98,12 @@ export interface Receipt {
   deliveredAt: number;
 }
 
-export interface ClipboardEnvelope {
-  version: 1;
-  eventId: string;
-  senderRelayDeviceId: string;
-  receiverRelayDeviceId: string;
-  createdAt: number;
-  createdAtMs: number;
-  expiresAt: number;
-  ciphertext: string;
-  nonce: string;
-  tag: string;
-}
-
 export interface UploadedPart {
   partNumber: number;
   etag: string;
+}
+
+export interface Acknowledgement {
+  manifest: RelayManifest;
+  receipt: Receipt;
 }
