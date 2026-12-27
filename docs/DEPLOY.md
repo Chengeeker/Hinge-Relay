@@ -1,6 +1,6 @@
 # Hinge Relay 部署指南
 
-本页介绍 Workers 和 R2 的网页与命令行部署。使用 Pages 或独立服务请直接阅读[三种部署方式与迁移指南](HOSTING.md)。
+本页介绍 Workers 和 R2 的网页与命令行部署（备用方式）。推荐直接使用 Windows 客户端一键部署，完整步骤见 [README](../README.md#方式一windows-一键部署到-cloudflare推荐)；使用 Pages 或独立服务请阅读[三种部署方式与迁移指南](HOSTING.md)。
 
 ## 一、网页端部署（推荐）
 
@@ -96,7 +96,7 @@
 https://你的-worker地址/v1/health
 ```
 
-看到包含 `service`、`relayVersion`、`apiVersion` 和 `configSchemaVersion` 的 JSON 后，再去 Hinge 的两台设备中填写 Worker 地址并注册设备。更新到本次版本后，`relayVersion` 应为 `1.0.1`。
+看到包含 `service`、`relayVersion`（`3.0.0`）、`apiVersion`、`configSchemaVersion` 和 `capabilities`（含 `files-v1`、`presence-v1`、`signal-v1`、`desktop-v1`）的 JSON 后，再去 Hinge 的两台设备中填写 Worker 地址并注册设备。
 
 ### 7. 如果缺少 R2 binding
 
