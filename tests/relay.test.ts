@@ -161,8 +161,8 @@ describe("Hinge Relay API", () => {
     const response = await fetchRelay(new Request("https://relay.test/v1/health"), env(bucket));
     const health = await response.json() as { serverTime: number };
     expect(health).toEqual({
-      service: "hinge-relay", relayVersion: "3.1.0", apiVersion: 1, configSchemaVersion: 1,
-      serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1", "invite-v1"],
+      service: "hinge-relay", relayVersion: "3.2.0", apiVersion: 1, configSchemaVersion: 1,
+      serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1", "invite-v1", "admin-ui-v1"],
     });
     expect(Math.abs(health.serverTime - Math.floor(Date.now() / 1000))).toBeLessThan(5);
     expect(response.headers.get("cache-control")).toBe("no-store");
@@ -195,6 +195,52 @@ describe("Hinge Relay API", () => {
     expect(results.map(r => r.status).sort()).toEqual([200, 429]);
     expect(results.find(r => r.status === 429)?.headers.get("retry-after")).toBe("60");
     expect(await bucket.head("receipts/device/old.json")).toBeNull();
+  });
+
+  it("serves the lightweight root web UI and protects admin endpoints", async () => {
+    const bucket = new MemoryBucket();
+    const page = await call(bucket, "/");
+    expect(page.status).toBe(200);
+    expect(page.headers.get("content-type")).toContain("text/html");
+    expect(page.headers.get("content-security-policy")).toContain("default-src 'none'");
+    const html = await page.text();
+    expect(html).toContain("Hinge Relay");
+    expect(html).not.toContain(adminToken);
+
+    expect((await call(bucket, "/v1/admin/devices")).status).toBe(401);
+    const reg = await call(bucket, "/v1/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ relayDeviceId: senderId, name: "DeskPC", platform: "windows", clientVersion: "3.14.1" }),
+    });
+    expect(reg.status).toBe(200);
+
+    const listRes = await call(bucket, "/v1/admin/devices", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(listRes.status).toBe(200);
+    const listData = await listRes.json() as { items: Array<{ relayDeviceId: string; name: string; tokenHash?: string }> };
+    expect(listData.items).toHaveLength(1);
+    expect(listData.items[0].name).toBe("DeskPC");
+    expect(listData.items[0].tokenHash).toBeUndefined();
+
+    const adminInvite = await call(bucket, "/v1/admin/invites", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ ttlSeconds: 600 }),
+    });
+    expect(adminInvite.status).toBe(200);
+    expect((await adminInvite.json() as { inviteCode: string }).inviteCode.length).toBeGreaterThanOrEqual(32);
+
+    const revoke = await call(bucket, `/v1/admin/devices/${senderId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(revoke.status).toBe(204);
+    const afterRevoke = await call(bucket, "/v1/admin/devices", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect((await afterRevoke.json() as { items: unknown[] }).items).toHaveLength(0);
   });
 
   it("does not expose the removed clipboard relay API", async () => {

@@ -47,6 +47,7 @@ import {
 } from "./lib/validation";
 import { parseQueryPeers } from "./lib/hub";
 import { claimCleanup, cleanupExpired } from "./lib/cleanup";
+import { WEB_UI_CSP, WEB_UI_HTML } from "./lib/webui";
 
 export { cleanupExpired };
 
@@ -59,6 +60,13 @@ function json(c: Context<{ Bindings: Env }>, body: unknown, status: ContentfulSt
 function error(c: Context<{ Bindings: Env }>, message: string, status: 400 | 401 | 403 | 404 | 409 | 410 | 413 | 415 | 422 | 429 | 500 | 503): Response {
   return json(c, { error: message }, status);
 }
+
+app.get("/", (c) => c.html(WEB_UI_HTML, 200, {
+  "Cache-Control": "no-store",
+  "Content-Security-Policy": WEB_UI_CSP,
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+}));
 
 app.use("/v1/*", async (c, next) => {
   if (c.req.method === "OPTIONS") c.res = new Response(null, { status: 204 });
@@ -79,6 +87,7 @@ const smallBody = jsonLimit(16 * 1024);
 app.use("/v1/register", smallBody);
 app.use("/v1/register/invite", smallBody);
 app.use("/v1/invites", smallBody);
+app.use("/v1/admin/invites", smallBody);
 app.use("/v1/transfers", smallBody);
 app.use("/v1/transfers/:transferId/complete", jsonLimit(4 * 1024 * 1024));
 
@@ -95,8 +104,8 @@ app.get("/v1/health", (c) => {
   const capabilities = c.env.RELAY_CAPABILITIES
     ? c.env.RELAY_CAPABILITIES.split(",").map((s) => s.trim()).filter(Boolean)
     : c.env.HUB
-      ? ["files-v1", "presence-v1", "signal-v1", "desktop-v1", "invite-v1"]
-      : ["files-v1", "invite-v1"];
+      ? ["files-v1", "presence-v1", "signal-v1", "desktop-v1", "invite-v1", "admin-ui-v1"]
+      : ["files-v1", "invite-v1", "admin-ui-v1"];
   return json(c, {
     service: "hinge-relay",
     relayVersion: RELAY_VERSION,
@@ -177,9 +186,24 @@ app.post("/v1/register", async (c) => {
   return registerNewDevice(c, body);
 });
 
-app.post("/v1/invites", async (c) => {
-  const issuer = await authenticateDevice(c.req.raw, c.env);
-  if (!issuer) return error(c, "device authentication failed", 401);
+async function requireAdmin(c: Context<{ Bindings: Env }>): Promise<Response | null> {
+  const adminAuth = verifyAdminToken(c.req.raw, c.env);
+  if (adminAuth === "not_configured") {
+    return json(c, {
+      error: `RELAY_ADMIN_TOKEN is not configured or is shorter than ${MIN_ADMIN_TOKEN_LENGTH} characters. Configure the deployment secret and restart or redeploy.`,
+      code: "admin_token_not_configured",
+    }, 503);
+  }
+  if (adminAuth === "invalid") {
+    return json(c, {
+      error: "Admin token is missing or incorrect. Check the Relay URL, confirm the saved secret is active, and paste its exact value.",
+      code: "admin_auth_failed",
+    }, 401);
+  }
+  return null;
+}
+
+async function issueInvite(c: Context<{ Bindings: Env }>, createdBy: string): Promise<Response> {
   let body: Record<string, unknown> = {};
   try {
     const raw = await c.req.text();
@@ -197,11 +221,83 @@ app.post("/v1/invites", async (c) => {
   const hash = await sha256Hex(inviteCode);
   await writeJson(c.env, inviteKey(hash), {
     version: 1,
-    createdBy: issuer.relayDeviceId,
+    createdBy,
     createdAt: now,
     expiresAt,
   });
   return json(c, { inviteCode, expiresAt });
+}
+
+app.get("/v1/admin/devices", async (c) => {
+  const denied = await requireAdmin(c);
+  if (denied) return denied;
+  const listed = await c.env.BUCKET.list({ prefix: "devices/", limit: 100 });
+  const rawDevices = [];
+  for (const obj of listed.objects) {
+    const id = obj.key.replace(/^devices\//, "").replace(/\.json$/, "");
+    if (!isSafeId(id)) continue;
+    const device = await readDevice(c.env, id);
+    if (!device) continue;
+    rawDevices.push(device);
+  }
+  let onlineMap: Record<string, { online?: boolean; lastSeen?: number | null }> = {};
+  if (c.env.HUB && rawDevices.length > 0) {
+    try {
+      const peers = rawDevices.slice(0, 32).map((d) => d.relayDeviceId).join(",");
+      const hub = c.env.HUB.get(c.env.HUB.idFromName("hub"));
+      const res = await hub.fetch(`https://hub.internal/internal/presence?peers=${encodeURIComponent(peers)}`, {
+        headers: { "X-Hinge-Internal-Device": rawDevices[0].relayDeviceId },
+      });
+      if (res.ok) {
+        const data = await res.json() as { peers?: Record<string, { online?: boolean; lastSeen?: number | null }> };
+        onlineMap = data.peers ?? {};
+      }
+    } catch {
+      // Presence lookup is best-effort for the admin overview.
+    }
+  }
+  const items = rawDevices.map((d) => ({
+    relayDeviceId: d.relayDeviceId,
+    name: d.name,
+    platform: d.platform,
+    clientVersion: d.clientVersion,
+    registeredAt: d.registeredAt,
+    lastSeen: onlineMap[d.relayDeviceId]?.lastSeen ?? d.lastSeen * 1000,
+    online: onlineMap[d.relayDeviceId]?.online === true,
+  }));
+  return json(c, { items });
+});
+
+app.delete("/v1/admin/devices/:relayDeviceId", async (c) => {
+  const denied = await requireAdmin(c);
+  if (denied) return denied;
+  const id = c.req.param("relayDeviceId");
+  if (!isSafeId(id)) return error(c, "invalid relayDeviceId", 422);
+  await c.env.BUCKET.delete(deviceKey(id));
+  return new Response(null, { status: 204 });
+});
+
+app.post("/v1/admin/invites", async (c) => {
+  const denied = await requireAdmin(c);
+  if (denied) return denied;
+  return issueInvite(c, "admin-ui");
+});
+
+app.post("/v1/admin/cleanup", async (c) => {
+  const denied = await requireAdmin(c);
+  if (denied) return denied;
+  if (!await claimCleanup(c.env)) {
+    c.header("Retry-After", "60");
+    return error(c, "cleanup already requested", 429);
+  }
+  await cleanupExpired(c.env);
+  return json(c, { ok: true });
+});
+
+app.post("/v1/invites", async (c) => {
+  const issuer = await authenticateDevice(c.req.raw, c.env);
+  if (!issuer) return error(c, "device authentication failed", 401);
+  return issueInvite(c, issuer.relayDeviceId);
 });
 
 app.post("/v1/register/invite", async (c) => {

@@ -1,6 +1,6 @@
 import type { RelayManifest, UploadedPart } from "../types";
 
-export const RELAY_VERSION = "3.1.0";
+export const RELAY_VERSION = "3.2.0";
 export const API_VERSION = 1;
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PART_SIZE = 8 * 1024 * 1024;

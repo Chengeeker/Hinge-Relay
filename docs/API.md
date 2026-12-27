@@ -51,6 +51,15 @@ Any already-registered device can authorize another device without sharing or ke
 - `POST /v1/invites` (authenticated with `Authorization: Bearer <deviceToken>` + `X-Hinge-Relay-Device`): optional JSON `{"ttlSeconds": 600}` (clamped to `60..1800`). Returns `{"inviteCode": "<32-byte-base64url>", "expiresAt": <unixSeconds>}`. The server stores only the SHA-256 hash.
 - `POST /v1/register/invite` (`Authorization: Bearer <inviteCode>`): registers the new device with `{"relayDeviceId", "name", "platform", "clientVersion"}`, atomically marks the invite consumed via `inviteused/{hash}.json` (`onlyIf` / `ON CONFLICT DO NOTHING`), deletes `invites/{hash}.json`, and returns `{"relayDeviceId", "deviceToken", "apiVersion": 1}`.
 
+### Built-in Lightweight Web UI & Admin APIs (`admin-ui-v1`)
+
+- `GET /`: serves a zero-dependency status & admin HTML page with strict CSP (`default-src 'none'`). Unauthenticated visitors see public health/capabilities only.
+- All admin endpoints require `Authorization: Bearer <RELAY_ADMIN_TOKEN>` (kept strictly in browser memory, never in URLs/cookies/storage):
+  - `GET /v1/admin/devices` — list registered devices (without `tokenHash`) and best-effort online status.
+  - `DELETE /v1/admin/devices/:relayDeviceId` — immediately revoke a device token.
+  - `POST /v1/admin/invites` — generate a single-use invite code (`60..1800s`).
+  - `POST /v1/admin/cleanup` — run one throttled expired-object cleanup pass.
+
 ## Relay 2.0.0 compatibility
 
 The Worker, Pages function and standalone server use the same API v1 payloads. Health adds `serverTime` (Unix seconds) and `maxTtlHours`. Choose an expiry at or before the server deadline. For a resume, reuse the original expiry and identity. Health is independent of storage and registration.
