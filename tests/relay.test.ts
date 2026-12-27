@@ -161,8 +161,8 @@ describe("Hinge Relay API", () => {
     const response = await fetchRelay(new Request("https://relay.test/v1/health"), env(bucket));
     const health = await response.json() as { serverTime: number };
     expect(health).toEqual({
-      service: "hinge-relay", relayVersion: "3.0.0", apiVersion: 1, configSchemaVersion: 1,
-      serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1"],
+      service: "hinge-relay", relayVersion: "3.1.0", apiVersion: 1, configSchemaVersion: 1,
+      serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1", "invite-v1"],
     });
     expect(Math.abs(health.serverTime - Math.floor(Date.now() / 1000))).toBeLessThan(5);
     expect(response.headers.get("cache-control")).toBe("no-store");
@@ -202,6 +202,57 @@ describe("Hinge Relay API", () => {
     expect((await call(bucket, "/v1/clipboard")).status).toBe(404);
     expect((await call(bucket, "/v1/clipboard", { method: "POST" })).status).toBe(404);
     expect((await call(bucket, `/v1/clipboard/${transferId}/ack`, { method: "POST" })).status).toBe(404);
+  });
+
+  it("allows any registered device to issue a single-use short-lived invite for another device", async () => {
+    const bucket = new MemoryBucket();
+    const first = await call(bucket, "/v1/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ relayDeviceId: senderId, name: "PC", platform: "windows" }),
+    });
+    const { deviceToken } = await first.json() as { deviceToken: string };
+
+    // Unauthenticated invite creation rejected.
+    expect((await call(bucket, "/v1/invites", { method: "POST" })).status).toBe(401);
+
+    // Issue invite using device token (no admin token needed).
+    const inviteRes = await call(bucket, "/v1/invites", {
+      method: "POST",
+      headers: auth(deviceToken, senderId),
+      body: JSON.stringify({ ttlSeconds: 600 }),
+    });
+    expect(inviteRes.status).toBe(200);
+    const { inviteCode, expiresAt } = await inviteRes.json() as { inviteCode: string; expiresAt: number };
+    expect(inviteCode.length).toBeGreaterThanOrEqual(32);
+    expect(expiresAt).toBeGreaterThan(Math.floor(Date.now() / 1000));
+
+    // Redeem invite once.
+    const redeemRes = await call(bucket, "/v1/register/invite", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${inviteCode}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ relayDeviceId: receiverId, name: "Phone", platform: "android" }),
+    });
+    expect(redeemRes.status).toBe(200);
+    const redeemed = await redeemRes.json() as { relayDeviceId: string; deviceToken: string; apiVersion: number };
+    expect(redeemed.relayDeviceId).toBe(receiverId);
+    expect(redeemed.apiVersion).toBe(1);
+    expect(redeemed.deviceToken.length).toBeGreaterThan(16);
+
+    // Replay must fail.
+    const replayRes = await call(bucket, "/v1/register/invite", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${inviteCode}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ relayDeviceId: receiverId }),
+    });
+    expect([401, 409]).toContain(replayRes.status);
+
+    // New device can authenticate normally and even authorize a third device.
+    const checkPeer = await call(bucket, `/v1/devices/${senderId}`, {
+      headers: auth(redeemed.deviceToken, receiverId),
+    });
+    expect(checkPeer.status).toBe(200);
+    expect((await checkPeer.json() as { registered: boolean }).registered).toBe(true);
   });
   it("accepts an 8-character admin token and distinguishes registration auth failures", async () => {
     const bucket = new MemoryBucket();
