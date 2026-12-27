@@ -1,6 +1,6 @@
 {
   "name": "hinge-relay",
-  "version": "3.2.0",
+  "version": "3.3.0",
   "private": true,
   "description": "Unified encrypted file, presence, signaling and desktop relay for Hinge on Workers, Pages or standalone Node.js.",
   "type": "module",

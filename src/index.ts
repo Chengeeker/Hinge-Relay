@@ -14,6 +14,9 @@ import {
 } from "./lib/auth";
 import {
   acknowledgementKey,
+  adminSessionKey,
+  adminTicketKey,
+  adminTicketUsedKey,
   blobKey,
   deviceKey,
   inboxKey,
@@ -187,6 +190,14 @@ app.post("/v1/register", async (c) => {
 });
 
 async function requireAdmin(c: Context<{ Bindings: Env }>): Promise<Response | null> {
+  const token = bearerToken(c.req.raw);
+  if (token && token.length >= 32 && token.length <= 128) {
+    const hash = await sha256Hex(token);
+    const session = await readJson<{ version: number; expiresAt: number }>(c.env, adminSessionKey(hash));
+    if (session && session.version === 1 && Number.isFinite(session.expiresAt) && session.expiresAt > Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+  }
   const adminAuth = verifyAdminToken(c.req.raw, c.env);
   if (adminAuth === "not_configured") {
     return json(c, {
@@ -202,6 +213,51 @@ async function requireAdmin(c: Context<{ Bindings: Env }>): Promise<Response | n
   }
   return null;
 }
+
+app.post("/v1/admin/web-ticket", async (c) => {
+  const device = await authenticateDevice(c.req.raw, c.env);
+  if (!device) return error(c, "device authentication failed", 401);
+  const now = Math.floor(Date.now() / 1000);
+  const expiresAt = now + 120;
+  const ticket = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const hash = await sha256Hex(ticket);
+  await writeJson(c.env, adminTicketKey(hash), {
+    version: 1,
+    createdBy: device.relayDeviceId,
+    createdAt: now,
+    expiresAt,
+  });
+  return json(c, { ticket, expiresAt });
+});
+
+app.post("/v1/admin/exchange", async (c) => {
+  const ticket = bearerToken(c.req.raw);
+  if (!ticket || ticket.length < 32 || ticket.length > 128) {
+    return json(c, { error: "Web login ticket is missing or invalid.", code: "ticket_invalid" }, 401);
+  }
+  const hash = await sha256Hex(ticket);
+  const record = await readJson<{ version: number; expiresAt: number }>(c.env, adminTicketKey(hash));
+  if (!record || record.version !== 1 || !Number.isFinite(record.expiresAt)) {
+    return json(c, { error: "Web login ticket not found or already used.", code: "ticket_invalid" }, 401);
+  }
+  const now = Math.floor(Date.now() / 1000);
+  if (record.expiresAt <= now) {
+    await c.env.BUCKET.delete(adminTicketKey(hash));
+    return json(c, { error: "Web login ticket has expired. Re-open from Hinge.", code: "ticket_expired" }, 410);
+  }
+  const claimed = await insertJson(c.env, adminTicketUsedKey(hash), { usedAt: now, expiresAt: record.expiresAt });
+  if (!claimed) {
+    return json(c, { error: "Web login ticket has already been used.", code: "ticket_used" }, 409);
+  }
+  await c.env.BUCKET.delete(adminTicketKey(hash));
+  const sessionToken = base64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const sessionExpiresAt = now + 1800;
+  await writeJson(c.env, adminSessionKey(await sha256Hex(sessionToken)), {
+    version: 1,
+    expiresAt: sessionExpiresAt,
+  });
+  return json(c, { sessionToken, expiresAt: sessionExpiresAt });
+});
 
 async function issueInvite(c: Context<{ Bindings: Env }>, createdBy: string): Promise<Response> {
   let body: Record<string, unknown> = {};

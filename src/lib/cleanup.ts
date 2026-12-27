@@ -76,7 +76,7 @@ export async function cleanupExpired(env: Env): Promise<void> {
   // One bounded page per prefix, with independent progress. A persistent
   // failure cannot starve unrelated keys. Failed objects remain for the
   // next sweep. A failed page listing resets its cursor (e.g. stale cursor).
-  for (const prefix of ["inbox/", "transfers/", "receipts/", "acknowledgements/", "invites/", "inviteused/", "clipboard/", claims]) {
+  for (const prefix of ["inbox/", "transfers/", "receipts/", "acknowledgements/", "invites/", "inviteused/", "admintickets/", "adminticketused/", "adminsessions/", "clipboard/", claims]) {
     try {
       const listed = await env.BUCKET.list({
         prefix, limit: prefix === "transfers/" ? 8 : 24, cursor: prior?.[prefix],
@@ -86,7 +86,7 @@ export async function cleanupExpired(env: Env): Promise<void> {
         try {
           if (prefix === "inbox/") await expireInbox(env, key, now);
           else if (prefix === "transfers/") await expireTransfer(env, key, now);
-          else if (prefix === "invites/" || prefix === "inviteused/") {
+          else if (prefix === "invites/" || prefix === "inviteused/" || prefix === "admintickets/" || prefix === "adminticketused/" || prefix === "adminsessions/") {
             const stored = await readJson<{ expiresAt?: number }>(env, key);
             if (!stored || !Number.isFinite(stored.expiresAt) || Number(stored.expiresAt) <= now) {
               await env.BUCKET.delete(key);

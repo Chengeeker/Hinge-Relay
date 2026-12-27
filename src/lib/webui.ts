@@ -58,7 +58,7 @@ code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12px}
   <section class="card">
     <h2>管理员面板</h2>
     <div id="loginBox">
-      <p class="muted" style="margin:0 0 10px">输入部署时的 <code>RELAY_ADMIN_TOKEN</code> 解锁设备管理、授权码生成与过期清理。令牌仅保存在当前页面内存中，刷新即清空。</p>
+      <p class="muted" style="margin:0 0 10px">可直接从电脑或手机 Hinge 的「设置 → Cloud Relay → 打开管理面板」一键免密进入；也可输入部署时的 <code>RELAY_ADMIN_TOKEN</code>。凭据仅保存在当前页面内存中，刷新即清空。</p>
       <div class="row">
         <input id="adminInput" type="password" placeholder="粘贴 RELAY_ADMIN_TOKEN" autocomplete="off">
         <button class="primary" id="unlockBtn">解锁管理</button>
@@ -199,7 +199,23 @@ $("lockBtn").onclick=()=>{
   $("inviteBox").classList.add("hidden");$("adminPanel").classList.add("hidden");$("loginBox").classList.remove("hidden");
   setMsg("已锁定并清空内存中的令牌。");
 };
+async function tryTicketLogin(){
+  const m=/^#ticket=([A-Za-z0-9_-]{32,128})$/.exec(location.hash||"");
+  if(!m)return;
+  history.replaceState(null,"",location.pathname+location.search);
+  setMsg("正在使用 Hinge 一次性票据登录管理面板…");
+  try{
+    const res=await fetch("/v1/admin/exchange",{method:"POST",headers:{"Authorization":"Bearer "+m[1]}});
+    const data=await res.json().catch(()=>({}));
+    if(!res.ok||!data.sessionToken)throw new Error(data.error||("HTTP "+res.status));
+    adminToken=data.sessionToken;
+    await loadDevices();
+    $("loginBox").classList.add("hidden");$("adminPanel").classList.remove("hidden");
+    setMsg("已通过 Hinge 一键免密进入管理面板（30 分钟有效）。","ok");
+  }catch(e){adminToken="";setMsg("一次性票据登录失败："+e.message,"err");}
+}
 loadHealth();
+tryTicketLogin();
 })();
 </script>
 </body>

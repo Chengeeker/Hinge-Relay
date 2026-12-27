@@ -8,6 +8,9 @@ export const receiptKey = (sender: string, id: string) => `receipts/${sender}/${
 export const acknowledgementKey = (receiver: string, id: string) => `acknowledgements/${receiver}/${id}.json`;
 export const inviteKey = (hash: string) => `invites/${hash}.json`;
 export const inviteUsedKey = (hash: string) => `inviteused/${hash}.json`;
+export const adminTicketKey = (hash: string) => `admintickets/${hash}.json`;
+export const adminTicketUsedKey = (hash: string) => `adminticketused/${hash}.json`;
+export const adminSessionKey = (hash: string) => `adminsessions/${hash}.json`;
 export async function readJson<T>(env: Env, key: string): Promise<T | null> {
   const object = await env.BUCKET.get(key);
   if (!object) return null;

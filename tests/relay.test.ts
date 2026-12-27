@@ -161,7 +161,7 @@ describe("Hinge Relay API", () => {
     const response = await fetchRelay(new Request("https://relay.test/v1/health"), env(bucket));
     const health = await response.json() as { serverTime: number };
     expect(health).toEqual({
-      service: "hinge-relay", relayVersion: "3.2.0", apiVersion: 1, configSchemaVersion: 1,
+      service: "hinge-relay", relayVersion: "3.3.0", apiVersion: 1, configSchemaVersion: 1,
       serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1", "invite-v1", "admin-ui-v1"],
     });
     expect(Math.abs(health.serverTime - Math.floor(Date.now() / 1000))).toBeLessThan(5);
@@ -241,6 +241,44 @@ describe("Hinge Relay API", () => {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect((await afterRevoke.json() as { items: unknown[] }).items).toHaveLength(0);
+  });
+
+  it("issues a single-use web-ticket for 1-click admin panel login without RELAY_ADMIN_TOKEN", async () => {
+    const bucket = new MemoryBucket();
+    const reg = await call(bucket, "/v1/register", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${adminToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ relayDeviceId: senderId, name: "DeskPC", platform: "windows" }),
+    });
+    const { deviceToken } = await reg.json() as { deviceToken: string };
+
+    expect((await call(bucket, "/v1/admin/web-ticket", { method: "POST" })).status).toBe(401);
+    const ticketRes = await call(bucket, "/v1/admin/web-ticket", {
+      method: "POST",
+      headers: auth(deviceToken, senderId),
+    });
+    expect(ticketRes.status).toBe(200);
+    const { ticket } = await ticketRes.json() as { ticket: string };
+
+    const exchangeRes = await call(bucket, "/v1/admin/exchange", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ticket}` },
+    });
+    expect(exchangeRes.status).toBe(200);
+    const { sessionToken } = await exchangeRes.json() as { sessionToken: string };
+
+    // Ticket replay rejected.
+    expect((await call(bucket, "/v1/admin/exchange", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${ticket}` },
+    })).status).toBe(401);
+
+    // Session token grants access to admin API without RELAY_ADMIN_TOKEN.
+    const devicesRes = await call(bucket, "/v1/admin/devices", {
+      headers: { Authorization: `Bearer ${sessionToken}` },
+    });
+    expect(devicesRes.status).toBe(200);
+    expect((await devicesRes.json() as { items: unknown[] }).items).toHaveLength(1);
   });
 
   it("does not expose the removed clipboard relay API", async () => {
