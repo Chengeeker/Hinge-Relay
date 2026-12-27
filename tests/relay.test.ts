@@ -161,8 +161,8 @@ describe("Hinge Relay API", () => {
     const response = await fetchRelay(new Request("https://relay.test/v1/health"), env(bucket));
     const health = await response.json() as { serverTime: number };
     expect(health).toEqual({
-      service: "hinge-relay", relayVersion: "2.0.0", apiVersion: 1, configSchemaVersion: 1,
-      serverTime: expect.any(Number), maxTtlHours: 24,
+      service: "hinge-relay", relayVersion: "3.0.0", apiVersion: 1, configSchemaVersion: 1,
+      serverTime: expect.any(Number), maxTtlHours: 24, capabilities: ["files-v1"],
     });
     expect(Math.abs(health.serverTime - Math.floor(Date.now() / 1000))).toBeLessThan(5);
     expect(response.headers.get("cache-control")).toBe("no-store");

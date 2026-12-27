@@ -1,14 +1,19 @@
 # 选择 Hinge Relay 部署方式
 
-三种部署使用相同的文件 API v1。两台设备使用同一个服务根地址和同一把文件加密密钥，各自注册领取设备令牌。Hinge 不提供公共中转服务器。
+Hinge Relay 3.0 保留原有文件 API v1，并统一整合实时在线状态（`presence-v1`）、信令（`signal-v1`）与公网桌面远控隧道（`desktop-v1`）。
 
-| 使用场景 | 选择 | 加密文件放在哪里 | 过期清理 |
-| --- | --- | --- | --- |
-| 已有 Worker，希望沿用域名和注册 | [Worker 部署指南](DEPLOY.md) | 自己的私有 R2 桶 | 内置 Cron Trigger |
-| 希望使用 Pages 域名和部署流程 | [Pages Functions](#pages-functions) | 自己的私有 R2 桶 | 独立定时任务 |
-| 希望中转完全独立于 Cloudflare | [独立服务](#独立服务) | 自己的 SQLite 数据目录 | 进程启动时及之后每小时执行 |
+| 使用场景 | 推荐度 | 加密文件放在哪里 | 实时状态与桌面远控 | 过期清理 |
+| --- | --- | --- | --- | --- |
+| **Windows 一键部署到 Cloudflare** | 首选 | 自动创建的私有 R2 桶 | 支持（Durable Object WSS） | 内置 Cron Trigger |
+| **独立 Docker Compose / Node.js 24** | 推荐（无 Cloudflare） | 本地 SQLite 数据目录 | 支持（内置 WebSocket Hub） | 启动时及每小时执行 |
+| [手动 Worker 部署](DEPLOY.md) | 兼容 | 自己的私有 R2 桶 | 支持（需配置 `HUB` DO 绑定） | 内置 Cron Trigger |
+| [Pages Functions](#pages-functions) | 仅文件 | 自己的私有 R2 桶 | 不支持 WebSocket（仅 HTTP 文件） | 独立定时任务 |
 
-服务端版本 2.0.0。打开自己仓库的 Actions，选择 `relay-ci` 成功的主线运行，在 Artifacts 中下载对应压缩包。若尚未构建，可在该工作流选择 Run workflow。两个包都能直接使用，无需在电脑上编译。仅使用可信来源的构建。
+服务端版本 `3.0.0`。GitHub Actions `relay-ci` 构建产物包含三个包：
+
+- `hinge-relay-worker`：单文件 `hinge-relay-worker.mjs`（含 Durable Object `HingeRelayHub`），供 Windows 客户端通过 Cloudflare REST API 一键上传。
+- `hinge-relay-node`：单文件 `relay.mjs` + `compose.yaml` + `Dockerfile`，支持文件 + 实时状态 + 桌面远控。
+- `hinge-relay-pages`：`_worker.js` + `_routes.json`，兼容仅需 HTTP 文件中转的 Pages Functions 部署。
 
 ## Pages Functions
 

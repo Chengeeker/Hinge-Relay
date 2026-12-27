@@ -11,6 +11,39 @@ X-Hinge-Relay-Device: <opaqueRelayDeviceId>
 
 Registration auth failures are distinguishable: `503` with code `admin_token_not_configured` means the Worker Secret is missing or shorter than 8 characters; `401` with code `admin_auth_failed` means the submitted token is missing or does not match. Eight characters is only the enforced floor; use a randomly generated token (16+ characters recommended), not a human-chosen short password. After adding or changing the secret in the Cloudflare dashboard, deploy the Worker before registering.
 
+## Unified Relay 3.0 (API v1 compatible)
+
+`GET /v1/health` reports `relayVersion: "3.0.0"`, `apiVersion: 1`, `configSchemaVersion: 1`, and a `capabilities` array:
+
+- Unified Worker & standalone Node.js 24: `["files-v1", "presence-v1", "signal-v1", "desktop-v1"]`
+- Pages Functions (HTTP only): `["files-v1"]`
+
+### Real-time Presence & Signaling (`GET /v1/presence`)
+
+Upgrade to WebSocket with the same device headers (`Authorization: Bearer <deviceToken>` and `X-Hinge-Relay-Device: <relayDeviceId>`). All presence/signal payloads are end-to-end encrypted by clients; the server stores and forwards opaque strings only.
+
+Client -> Server JSON frames (max 16 KiB):
+
+- `"ping"` (or `{"type":"ping"}`) -> server replies `"pong"` (handled at Cloudflare edge without waking the Durable Object).
+- `{"type":"presence","seq":1,"payload":"<opaque-e2ee-<=4096>"}` -> updates state monotonically by `seq` and broadcasts `peer_update` to subscribers.
+- `{"type":"subscribe","peers":["<relayDeviceId>",...]}` (max 32) -> registers live subscriptions and returns `snapshot`.
+- `{"type":"query","peers":["<relayDeviceId>",...]}` -> one-shot `snapshot`.
+- `{"type":"signal","to":"<relayDeviceId>","signalId":"<id>","payload":"<opaque-e2ee-<=8192>"}` -> forwards live to peer if connected and replies `{"type":"signal_ack","signalId":"...","delivered":true|false}`.
+
+Server -> Client frames:
+
+- `{"type":"snapshot","serverTime":<ms>,"peers":{"<id>":{"online":true,"lastSeen":<ms>,"seq":1,"payload":"..."}}}`
+- `{"type":"peer_update","relayDeviceId":"<id>","online":true|false,"lastSeen":<ms>,"seq":1,"payload":"..."}`
+- `{"type":"signal","from":"<id>","signalId":"<id>","payload":"...","ts":<ms>}`
+- `{"type":"signal_ack","signalId":"<id>","delivered":true|false}`
+
+HTTP fallback: `GET /v1/presence?peers=id1,id2` (authenticated) returns `{"serverTime":<ms>,"peers":{...}}`.
+
+### Unified Desktop Tunnel
+
+- Unified mode (reuses device token auth): `GET /v1/desktop/host` and `GET /v1/desktop/phone?target=<hostRelayDeviceId>` (WebSocket upgrade). Both peers receive `"ready"` when paired; binary frames (<= 64 KiB) and phone flow-control `"ack:<bytes>"` frames are forwarded blindly.
+- Legacy compatibility: `GET /v1/host` and `GET /v1/phone` remain available when `HOST_KEY` and `PHONE_KEY` (64 lowercase hex chars each) are configured.
+
 ## Relay 2.0.0 compatibility
 
 The Worker, Pages function and standalone server use the same API v1 payloads. Health adds `serverTime` (Unix seconds) and `maxTtlHours`. Choose an expiry at or before the server deadline. For a resume, reuse the original expiry and identity. Health is independent of storage and registration.

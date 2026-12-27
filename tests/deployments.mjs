@@ -8,12 +8,16 @@ import { tmpdir } from "node:os";
 import { resolve, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { DatabaseSync } from "node:sqlite";
+import WebSocket from "ws";
 
 const secret = () => randomBytes(32).toString("hex");
 const admin = secret(), cleanup = secret();
+const legacyHostKey = secret(), legacyPhoneKey = secret();
 const root = await mkdtemp(join(tmpdir(), "hinge-ci-"));
 const origin = "http://127.0.0.1:18967";
+const wsOrigin = "ws://127.0.0.1:18967";
 const env = { ...process.env, HOST:"127.0.0.1", PORT:"18967", RELAY_ADMIN_TOKEN:admin, RELAY_DATA_DIR:root,
+  HOST_KEY:legacyHostKey, PHONE_KEY:legacyPhoneKey,
   DEFAULT_TTL_HOURS:"24", WRANGLER_SEND_METRICS:"false", CI:"true" };
 let child;
 async function start(mode) {
@@ -64,6 +68,11 @@ async function roundTrip(mode) {
   assert.equal(health.maxTtlHours,24);
   const a = "sender-10000", b = "receiver-20000";
   const sender = await register(a), receiver = await register(b);
+  if (mode === "node") {
+    assert.ok(health.capabilities.includes("presence-v1"));
+    assert.ok(health.capabilities.includes("desktop-v1"));
+    await verifyNodeHub(a, sender, b, receiver);
+  }
   await api("GET","inbox",{},undefined,401);
   const id = randomUUID(), base = "transfers/" + id;
   const partSize = 8*1024*1024;
@@ -121,6 +130,88 @@ async function roundTrip(mode) {
     db.close();
   }
   console.log(mode + " passed: registration, multipart resume, decrypt, duplicate complete/ack, receipt and cleanup");
+}
+async function openWs(path, headers) {
+  const ws = new WebSocket(wsOrigin + path, { headers });
+  const queue = [];
+  const waiters = [];
+  ws.on("message", (data, isBinary) => {
+    const item = { data, isBinary };
+    const waiter = waiters.shift();
+    if (waiter) waiter.resolve(item);
+    else queue.push(item);
+  });
+  ws.next = () => {
+    if (queue.length) return Promise.resolve(queue.shift());
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        resolve: (item) => { clearTimeout(timer); resolve(item); },
+        reject,
+      };
+      const timer = setTimeout(() => {
+        const idx = waiters.indexOf(waiter);
+        if (idx >= 0) waiters.splice(idx, 1);
+        reject(new Error("WS message timeout on " + path));
+      }, 5000);
+      waiters.push(waiter);
+    });
+  };
+  await once(ws, "open");
+  return ws;
+}
+async function verifyNodeHub(a, senderHeaders, b, receiverHeaders) {
+  const wsA = await openWs("/v1/presence", senderHeaders);
+  const wsB = await openWs("/v1/presence", receiverHeaders);
+  try {
+    wsB.send(JSON.stringify({ type: "subscribe", peers: [a] }));
+    const snap = JSON.parse((await wsB.next()).data.toString());
+    assert.equal(snap.type, "snapshot");
+    assert.equal(snap.peers[a].online, true);
+
+    wsA.send(JSON.stringify({ type: "presence", seq: 1, payload: "opaque-presence-a" }));
+    const update = JSON.parse((await wsB.next()).data.toString());
+    assert.equal(update.type, "peer_update");
+    assert.equal(update.relayDeviceId, a);
+    assert.equal(update.online, true);
+    assert.equal(update.payload, "opaque-presence-a");
+
+    const httpSnap = await api("GET", "presence?peers=" + encodeURIComponent(a), receiverHeaders);
+    assert.equal(httpSnap.peers[a].online, true);
+    assert.equal(httpSnap.peers[a].payload, "opaque-presence-a");
+
+    wsA.send(JSON.stringify({ type: "signal", to: b, signalId: "sig-1", payload: "inbox-hint" }));
+    assert.equal(JSON.parse((await wsA.next()).data.toString()).delivered, true);
+    assert.equal(JSON.parse((await wsB.next()).data.toString()).payload, "inbox-hint");
+
+    wsA.close();
+    const offline = JSON.parse((await wsB.next()).data.toString());
+    assert.equal(offline.type, "peer_update");
+    assert.equal(offline.online, false);
+
+    // Unified desktop tunnel with device tokens.
+    const dHost = await openWs("/v1/desktop/host", senderHeaders);
+    const dPhone = await openWs("/v1/desktop/phone?target=" + encodeURIComponent(a), receiverHeaders);
+    assert.equal((await dHost.next()).data.toString(), "ready");
+    assert.equal((await dPhone.next()).data.toString(), "ready");
+    const bin = Buffer.from([1, 2, 3, 4]);
+    dHost.send(bin);
+    assert.ok((await dPhone.next()).data.equals(bin));
+    dPhone.send("ack:131072");
+    assert.equal((await dHost.next()).data.toString(), "ack:131072");
+    dHost.close();
+    dPhone.close();
+
+    // Legacy desktop tunnel compatibility (/v1/host + /v1/phone).
+    const lHost = await openWs("/v1/host", bearer(legacyHostKey));
+    const lPhone = await openWs("/v1/phone", bearer(legacyPhoneKey));
+    assert.equal((await lHost.next()).data.toString(), "ready");
+    assert.equal((await lPhone.next()).data.toString(), "ready");
+    lHost.close();
+    lPhone.close();
+  } finally {
+    wsA.close();
+    wsB.close();
+  }
 }
 try {
   await roundTrip("node");

@@ -38,12 +38,35 @@ export interface RelayBucket {
   resumeMultipartUpload(key: string, uploadId: string): RelayMultipart;
 }
 
+export interface HubNamespace {
+  idFromName(name: string): unknown;
+  get(id: unknown): { fetch(input: Request | string, init?: RequestInit): Promise<Response> };
+}
+
 export interface Env {
   BUCKET: RelayBucket;
+  HUB?: HubNamespace;
+  HOST_KEY?: string;
+  PHONE_KEY?: string;
   RELAY_ADMIN_TOKEN?: string;
   RELAY_CLEANUP_TOKEN?: string;
   RELAY_VERSION?: string;
+  RELAY_CAPABILITIES?: string;
   DEFAULT_TTL_HOURS?: string;
+}
+
+export interface PresenceRecord {
+  relayDeviceId: string;
+  lastSeen: number;
+  seq: number;
+  payload: string | null;
+}
+
+export interface PresenceSnapshotItem {
+  online: boolean;
+  lastSeen: number | null;
+  seq: number | null;
+  payload: string | null;
 }
 
 export interface DeviceRecord {

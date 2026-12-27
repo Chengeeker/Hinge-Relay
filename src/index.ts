@@ -39,9 +39,11 @@ import {
   isUploadedPart,
   MAX_PART_COUNT,
   PART_SIZE,
+  RELAY_VERSION,
   safeName,
   ttlHours,
 } from "./lib/validation";
+import { parseQueryPeers } from "./lib/hub";
 import { claimCleanup, cleanupExpired } from "./lib/cleanup";
 
 export { cleanupExpired };
@@ -85,14 +87,34 @@ app.onError((cause, c) => {
   return error(c, "relay operation failed", 500);
 });
 
-app.get("/v1/health", (c) => json(c, {
-  service: "hinge-relay",
-  relayVersion: "2.0.0",
-  apiVersion: API_VERSION,
-  configSchemaVersion: CONFIG_SCHEMA_VERSION,
-  serverTime: Math.floor(Date.now() / 1000),
-  maxTtlHours: ttlHours(c.env.DEFAULT_TTL_HOURS),
-}));
+app.get("/v1/health", (c) => {
+  const capabilities = c.env.RELAY_CAPABILITIES
+    ? c.env.RELAY_CAPABILITIES.split(",").map((s) => s.trim()).filter(Boolean)
+    : c.env.HUB
+      ? ["files-v1", "presence-v1", "signal-v1", "desktop-v1"]
+      : ["files-v1"];
+  return json(c, {
+    service: "hinge-relay",
+    relayVersion: RELAY_VERSION,
+    apiVersion: API_VERSION,
+    configSchemaVersion: CONFIG_SCHEMA_VERSION,
+    serverTime: Math.floor(Date.now() / 1000),
+    maxTtlHours: ttlHours(c.env.DEFAULT_TTL_HOURS),
+    capabilities,
+  });
+});
+
+app.get("/v1/presence", async (c) => {
+  const device = await authenticateDevice(c.req.raw, c.env);
+  if (!device) return error(c, "device authentication failed", 401);
+  if (!c.env.HUB) return error(c, "presence not supported on this deployment", 404);
+  const peers = parseQueryPeers(c.req.query("peers"));
+  if (peers === null) return error(c, "invalid peers query", 422);
+  const hub = c.env.HUB.get(c.env.HUB.idFromName("hub"));
+  return hub.fetch(`https://hub.internal/internal/presence?peers=${encodeURIComponent(peers.join(","))}`, {
+    headers: { "X-Hinge-Internal-Device": device.relayDeviceId },
+  });
+});
 
 app.post("/v1/maintenance/cleanup", async (c) => {
   const secret = c.env.RELAY_CLEANUP_TOKEN?.trim() ?? "";

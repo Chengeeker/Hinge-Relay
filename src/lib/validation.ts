@@ -1,10 +1,36 @@
 import type { RelayManifest, UploadedPart } from "../types";
 
+export const RELAY_VERSION = "3.0.0";
 export const API_VERSION = 1;
 export const CONFIG_SCHEMA_VERSION = 1;
 export const PART_SIZE = 8 * 1024 * 1024;
 export const MAX_PART_COUNT = 10000;
 export const MAX_TTL_HOURS = 24 * 30;
+export const MAX_PRESENCE_PEERS = 32;
+export const MAX_PRESENCE_PAYLOAD = 4096;
+export const MAX_SIGNAL_PAYLOAD = 8192;
+export const MAX_HUB_FRAME_BYTES = 16 * 1024;
+export const MAX_DESKTOP_FRAME_BYTES = 65536;
+
+export function isPeerList(value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= MAX_PRESENCE_PEERS && value.every(isSafeId);
+}
+
+export function isOpaquePayload(value: unknown, maxLength: number): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= maxLength;
+}
+
+export function isSignalId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(value);
+}
+
+export function isHex64Key(value: unknown): value is string {
+  return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+}
+
+export function isDesktopAck(value: unknown): value is string {
+  return typeof value === "string" && /^ack:[1-9][0-9]{0,17}$/.test(value);
+}
 export function isSafeId(value: unknown): value is string {
   return typeof value === "string" && /^[A-Za-z0-9_-]{8,160}$/.test(value);
 }

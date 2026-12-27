@@ -1,5 +1,11 @@
 import type { DeviceRecord, Env } from "../types";
-import { isSafeId } from "./validation";
+import { isHex64Key, isSafeId } from "./validation";
+
+export function verifyHexKey(request: Request, configured: string | undefined): boolean {
+  if (!isHex64Key(configured)) return false;
+  const provided = bearerToken(request);
+  return provided !== null && isHex64Key(provided) && constantTimeEqual(provided, configured);
+}
 
 export function bearerToken(request: Request): string | null {
   const value = request.headers.get("Authorization") ?? "";
